@@ -86,7 +86,7 @@ class FeatureSelectionResult:
         return self.output_dir / "shap_feature_ranking.csv"
 
 
-def _build_baseline_model(n_estimators: int, random_state: int, n_jobs: int) -> Any:
+def build_baseline_model(n_estimators: int, random_state: int, n_jobs: int) -> Any:
     """Instantiate the light XGBoost ranking model."""
     from xgboost import XGBClassifier
 
@@ -99,15 +99,27 @@ def _build_baseline_model(n_estimators: int, random_state: int, n_jobs: int) -> 
     return XGBClassifier(**params)
 
 
-def _tree_contributions(model: Any, X: np.ndarray) -> np.ndarray:
-    """Return TreeSHAP contributions with shape ``(n_rows, n_features)``."""
+def _tree_contributions(
+    model: Any,
+    X: np.ndarray,
+    feature_names: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Return TreeSHAP contributions with shape ``(n_rows, n_features)``.
+
+    ``feature_names`` is forwarded to the ``DMatrix``: XGBoost validates that
+    the prediction data carries the same feature names the booster was trained
+    with, so omitting them raises ``data did not contain feature names``.
+    """
     import xgboost as xgb
 
     try:
         booster = model.get_booster()
     except AttributeError as exc:  # pragma: no cover - non-XGB model
         raise TypeError("compute_tree_shap expects a fitted XGBoost model") from exc
-    contribs = booster.predict(xgb.DMatrix(X), pred_contribs=True)
+    matrix = xgb.DMatrix(
+        X, feature_names=list(feature_names) if feature_names is not None else None
+    )
+    contribs = booster.predict(matrix, pred_contribs=True)
     # The last column is the bias term.
     return np.asarray(contribs)[:, :-1]
 
@@ -150,7 +162,9 @@ def compute_tree_shap(
         sample = X_background.sample(n=take, random_state=random_state)
     started = time.perf_counter()
     values = _tree_contributions(
-        model, np.ascontiguousarray(sample.to_numpy(dtype=np.float32))
+        model,
+        np.ascontiguousarray(sample.to_numpy(dtype=np.float32)),
+        feature_names=[str(name) for name in sample.columns],
     )
     LOGGER.info(
         "Computed TreeSHAP for %d x %d features in %.1fs",
@@ -256,6 +270,21 @@ def _plot_ranking(
     return written
 
 
+def rank_training_sample(
+    model: Any, X_train: pd.DataFrame, shap_sample_size: int, random_state: int
+) -> tuple[pd.Series, np.ndarray, pd.DataFrame]:
+    """Rank the features of an already fitted development-window model."""
+    sample = X_train.sample(
+        n=min(len(X_train), shap_sample_size), random_state=random_state
+    )
+    contribs = compute_tree_shap(
+        model, sample, max_samples=shap_sample_size, random_state=random_state
+    )
+    explained = sample.loc[sample.index[: len(contribs)]]
+    mean_abs = rank_features_by_shap(contribs, list(X_train.columns))
+    return mean_abs, contribs, explained
+
+
 def run_feature_selection(
     X_train: pd.DataFrame,
     y_train: pd.Series,
@@ -301,7 +330,7 @@ def run_feature_selection(
         top_n = X_train.shape[1]
 
     started = time.perf_counter()
-    model = _build_baseline_model(n_estimators, random_state, n_jobs)
+    model = build_baseline_model(n_estimators, random_state, n_jobs)
     LOGGER.info("Fitting baseline XGBoost on %s rows", f"{len(X_train):,}")
     model.fit(X_train, y_train)
 
@@ -317,14 +346,9 @@ def run_feature_selection(
             average_precision_score(y_valid, valid_scores),
         )
 
-    sample = X_train.sample(
-        n=min(len(X_train), shap_sample_size), random_state=random_state
+    mean_abs, contribs, explained = rank_training_sample(
+        model, X_train, shap_sample_size, random_state
     )
-    contribs = compute_tree_shap(
-        model, sample, max_samples=shap_sample_size, random_state=random_state
-    )
-    explained = sample.loc[sample.index[: len(contribs)]]
-    mean_abs = rank_features_by_shap(contribs, list(X_train.columns))
     selected = mean_abs.head(top_n).index.tolist()
 
     ranking = mean_abs.reset_index()

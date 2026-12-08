@@ -993,6 +993,35 @@ class StackingEnsemble:
         self._fitted = True
         return self
 
+    def fit_from_oof(
+        self,
+        probabilities: pd.DataFrame,
+        labels: pd.Series,
+        estimators: Mapping[str, Any],
+        features: Sequence[str],
+    ) -> StackingEnsemble:
+        """Fit the meta-model on fold-local scores and attach its fitted bases."""
+        from sklearn.linear_model import LogisticRegression
+
+        if self.passthrough or self.backend != "time_oof":
+            raise ValueError(
+                "precomputed OOF fitting requires the probability-only time backend"
+            )
+        self.meta_learner_ = LogisticRegression(
+            C=self.meta_c,
+            max_iter=2000,
+            random_state=self.random_state,
+            class_weight=self.meta_class_weight,
+        )
+        full = probabilities[self.model_names].reindex(labels.index).to_numpy()
+        self.oof_mask_ = np.isfinite(full).all(axis=1)
+        self._log_oof_quality(full, self.oof_mask_, labels)
+        self.meta_learner_.fit(full[self.oof_mask_], labels.to_numpy()[self.oof_mask_])
+        self.estimators_ = [estimators[name] for name in self.model_names]
+        self._feature_names = list(features)
+        self._fitted = True
+        return self
+
     def _fit_sklearn_backend(
         self, X: pd.DataFrame, y: pd.Series, started: float
     ) -> StackingEnsemble:

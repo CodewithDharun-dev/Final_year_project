@@ -60,35 +60,6 @@ from src.preprocessing import (
 # Fixtures
 # --------------------------------------------------------------------------- #
 @pytest.fixture()
-def synthetic_frame() -> pd.DataFrame:
-    """Small IEEE-CIS-shaped frame with a learnable fraud signal."""
-    rng = np.random.default_rng(7)
-    n_rows = 800
-    fraud = (rng.random(n_rows) < 0.12).astype(int)
-    amount = rng.gamma(2.0, 40.0, n_rows) + fraud * 120.0
-    frame = pd.DataFrame(
-        {
-            "TransactionID": np.arange(1, n_rows + 1),
-            "isFraud": fraud,
-            "TransactionDT": np.sort(rng.integers(86_400, 15_811_131, n_rows)),
-            "TransactionAmt": amount,
-            "ProductCD": rng.choice(["W", "C", "H", "S", "R"], n_rows),
-            "card1": rng.integers(1_000, 9_000, n_rows),
-            "card4": rng.choice(["visa", "mastercard", "discover"], n_rows),
-            "P_emaildomain": rng.choice(["gmail.com", "aol.com", None], n_rows),
-            "C13": rng.integers(0, 500, n_rows),
-            "V12": rng.normal(size=n_rows),
-            "id_31": rng.choice(["chrome 70", "safari 10", None], n_rows),
-        }
-    )
-    frame.loc[rng.random(n_rows) < 0.30, "C13"] = np.nan
-    frame["constant_col"] = 1.0
-    frame["mostly_missing"] = np.nan
-    frame.loc[:9, "mostly_missing"] = 1.0
-    return frame
-
-
-@pytest.fixture()
 def small_config(tmp_path: Path) -> PipelineConfig:
     """Configuration pointing at a temporary project root."""
     return PipelineConfig(
@@ -623,6 +594,27 @@ def test_clean_cognitive_columns_is_case_insensitive() -> None:
     _clean_cognitive_columns(frame)
     assert frame["dev"].isna().sum() == 4  # three placeholders + original None
     assert frame["dev"].dropna().tolist() == ["chrome 70"]
+
+
+def test_compute_tree_shap_accepts_named_features() -> None:
+    """Regression: TreeSHAP must work with a numpy matrix + named features.
+
+    XGBoost validates feature names on ``predict``; passing an unnamed
+    ``DMatrix`` raises ``data did not contain feature names``. This guards the
+    ``feature_names`` wiring in ``_tree_contributions``.
+    """
+    from src.feature_selection import compute_tree_shap
+
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.normal(size=(200, 4)).astype("float32"), columns=list("abcd"))
+    y = pd.Series((X["a"] + rng.normal(size=200) * 0.5 > 0.5).astype(int))
+    model = build_model("xgboost", y_train=y, n_jobs=1, overrides={"n_estimators": 20})
+    model.fit(X, y)
+    values = compute_tree_shap(model, X.head(50), max_samples=50)
+    assert values.shape == (50, 4)
+    assert np.isfinite(values).all()
+    with pytest.raises(ValueError, match="feature_names mismatch"):
+        compute_tree_shap(model, X.head(50).iloc[:, ::-1])
 
 
 def test_processed_dataset_round_trip_preserves_time(

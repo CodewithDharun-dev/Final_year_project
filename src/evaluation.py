@@ -130,7 +130,13 @@ class EvaluationReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise to a JSON-compatible dictionary."""
-        return asdict(self)
+        payload = asdict(self)
+        for key in ("metrics_at_default", "metrics_at_optimal"):
+            payload[key] = {
+                name: value if np.isfinite(value) else None
+                for name, value in payload[key].items()
+            }
+        return payload
 
     def summary_line(self) -> str:
         """Single-line, log-friendly summary."""
@@ -207,7 +213,7 @@ def compute_metrics(
         "balanced_accuracy": float(balanced_accuracy_score(y_true_arr, predictions))
         if has_both_classes
         else float("nan"),
-        "brier": float(brier_score_loss(y_true_arr, y_prob_arr)),
+        "brier": float(brier_score_loss(y_true_arr, y_prob_arr, pos_label=1)),
         "precision": float(precision_score(y_true_arr, predictions, zero_division=0)),
         "recall": float(recall_score(y_true_arr, predictions, zero_division=0)),
         "accuracy": float((tp + tn) / max(1, y_true_arr.size)),
@@ -279,68 +285,47 @@ def optimise_threshold(
     y_prob_arr = np.asarray(y_prob, dtype=np.float64).ravel()
     if y_true_arr.shape != y_prob_arr.shape:
         raise ValueError("y_true and y_prob must have the same shape")
+    if (
+        not np.isin(y_true_arr, [0, 1]).all()
+        or not np.isfinite(y_prob_arr).all()
+        or np.any((y_prob_arr < 0) | (y_prob_arr > 1))
+    ):
+        raise ValueError("expected binary labels and finite probabilities in [0, 1]")
     if grid_size < 2:
         raise ValueError("grid_size must be >= 2")
 
     positives = int(y_true_arr.sum())
-    negatives = int(y_true_arr.size - positives)
-
-    if positives == 0 or negatives == 0:
-        LOGGER.warning("Threshold search skipped: single-class labels present")
-        threshold = float(target_recall or 0.5)
-        predictions = (y_prob_arr >= threshold).astype(int)
-        cost = float(
-            np.sum((y_true_arr == 1) & (predictions == 0)) * fraud_cost
-            + np.sum((y_true_arr == 0) & (predictions == 1)) * friction_cost
-        )
-        return ThresholdResult(
-            threshold=threshold,
-            cost=cost,
-            fraud_cost=fraud_cost,
-            friction_cost=friction_cost,
-            true_positives=int(np.sum((y_true_arr == 1) & (predictions == 1))),
-            false_positives=int(np.sum((y_true_arr == 0) & (predictions == 1))),
-            true_negatives=int(np.sum((y_true_arr == 0) & (predictions == 0))),
-            false_negatives=int(np.sum((y_true_arr == 1) & (predictions == 0))),
-            precision=0.0,
-            recall=0.0,
-            f1=0.0,
-        )
-
+    if not len(y_true_arr):
+        raise ValueError("cannot select a threshold on an empty period")
+    if target_recall is not None and not 0 <= target_recall <= 1:
+        raise ValueError("target_recall must lie in [0, 1]")
+    if not positives and target_recall:
+        raise ValueError("a positive recall floor requires positive calibration labels")
     order = np.argsort(-y_prob_arr, kind="mergesort")
     sorted_prob = y_prob_arr[order]
     sorted_true = y_true_arr[order]
     tp_cumulative = np.cumsum(sorted_true)
     fp_cumulative = np.cumsum(1 - sorted_true)
 
-    thresholds = np.linspace(0.0, 1.0, grid_size)
+    thresholds = np.append(np.linspace(0.0, 1.0, grid_size), np.nextafter(1.0, np.inf))
+    ascending_negative_prob = -sorted_prob
     best: tuple[float, float] | None = None
     for threshold in thresholds:
         # Predict positive for every row with prob >= threshold.
-        position = int(np.searchsorted(-sorted_prob, -threshold, side="right"))
+        position = int(
+            np.searchsorted(ascending_negative_prob, -threshold, side="right")
+        )
         tp = int(tp_cumulative[position - 1]) if position else 0
         fp = int(fp_cumulative[position - 1]) if position else 0
         fn = positives - tp
-        if target_recall is not None and tp / positives < target_recall:
+        if target_recall and tp / positives < target_recall:
             continue
         cost = fn * fraud_cost + fp * friction_cost
         if best is None or cost < best[1]:
             best = (float(threshold), float(cost))
 
-    if best is None:  # recall floor unreachable on the grid
-        LOGGER.warning(
-            "Recall floor %.2f unreachable; retrying on observed probabilities",
-            target_recall or 0.0,
-        )
-        return optimise_threshold(
-            y_true_arr,
-            y_prob_arr,
-            fraud_cost=fraud_cost,
-            friction_cost=friction_cost,
-            grid_size=grid_size,
-            target_recall=None,
-        )
-
+    if best is None:
+        raise ValueError("no decision threshold meets the requested recall")
     threshold, cost = best
     predictions = (y_prob_arr >= threshold).astype(int)
     tp = int(np.sum((y_true_arr == 1) & (predictions == 1)))
@@ -522,6 +507,7 @@ def plot_threshold_cost_curve(
     friction_cost: float = DEFAULT_FRICTION_COST,
     model_name: str = "model",
     save_path: Path | str | None = None,
+    decision_threshold: float | None = None,
     target_recall: float | None = None,
 ) -> Path:
     """Plot expected cost versus decision threshold, marking the optimum."""
@@ -534,21 +520,22 @@ def plot_threshold_cost_curve(
         fn = np.sum((y_true_arr == 1) & (predictions == 0))
         fp = np.sum((y_true_arr == 0) & (predictions == 1))
         costs.append(fn * fraud_cost + fp * friction_cost)
-    optimum = optimise_threshold(
-        y_true_arr,
-        y_prob_arr,
-        fraud_cost=fraud_cost,
-        friction_cost=friction_cost,
-        target_recall=target_recall,
-    )
+    if decision_threshold is None:
+        decision_threshold = optimise_threshold(
+            y_true_arr,
+            y_prob_arr,
+            fraud_cost=fraud_cost,
+            friction_cost=friction_cost,
+            target_recall=target_recall,
+        ).threshold
 
     fig, ax = plt.subplots(figsize=(7, 4.5))
     ax.plot(grid, costs, color="#1f4e79")
     ax.axvline(
-        optimum.threshold,
+        decision_threshold,
         color="#c1121f",
         linestyle="--",
-        label=f"optimal p={optimum.threshold:.3f} (cost {optimum.cost:,.0f})",
+        label=f"operating threshold={decision_threshold:.3f}",
     )
     ax.set_xlabel("Decision threshold")
     ax.set_ylabel("Expected cost")
@@ -575,6 +562,8 @@ def evaluate_predictions(
     figures_dir: Path | str | None = None,
     threshold_grid_size: int = 501,
     target_recall: float | None = None,
+    decision_threshold: float | None = None,
+    evaluation_period: str | None = None,
     make_figures: bool = True,
 ) -> EvaluationReport:
     """Evaluate probabilities end-to-end and persist diagnostic figures.
@@ -594,39 +583,47 @@ def evaluate_predictions(
     metrics_default = compute_metrics(
         y_true_arr, y_prob_arr, threshold=threshold_default
     )
-    optimum = optimise_threshold(
-        y_true_arr,
-        y_prob_arr,
-        fraud_cost=fraud_cost,
-        friction_cost=friction_cost,
-        grid_size=threshold_grid_size,
-        target_recall=target_recall,
-    )
+    if decision_threshold is None:
+        decision_threshold = optimise_threshold(
+            y_true_arr,
+            y_prob_arr,
+            fraud_cost=fraud_cost,
+            friction_cost=friction_cost,
+            grid_size=threshold_grid_size,
+            target_recall=target_recall,
+        ).threshold
     metrics_optimal = compute_metrics(
-        y_true_arr, y_prob_arr, threshold=optimum.threshold
+        y_true_arr, y_prob_arr, threshold=decision_threshold
     )
 
+    operating_cost = (
+        metrics_optimal["false_negatives"] * fraud_cost
+        + metrics_optimal["false_positives"] * friction_cost
+    )
     if make_figures:
         directory = Path(figures_dir) if figures_dir else Path("outputs/figures")
         directory.mkdir(parents=True, exist_ok=True)
+        plot_label = (
+            f"{model_name} ({evaluation_period})" if evaluation_period else model_name
+        )
         plot_confusion_matrix(
             y_true_arr,
             y_prob_arr,
-            threshold=optimum.threshold,
-            model_name=model_name,
+            threshold=decision_threshold,
+            model_name=plot_label,
             save_path=directory / f"confusion_matrix_{model_name}.png",
         )
         plot_precision_recall_curve(
             y_true_arr,
             y_prob_arr,
-            model_name=model_name,
+            model_name=plot_label,
             save_path=directory / f"precision_recall_{model_name}.png",
-            threshold_marker=optimum.threshold,
+            threshold_marker=decision_threshold,
         )
         plot_roc_curve(
             y_true_arr,
             y_prob_arr,
-            model_name=model_name,
+            model_name=plot_label,
             save_path=directory / f"roc_{model_name}.png",
         )
         plot_threshold_cost_curve(
@@ -634,8 +631,9 @@ def evaluate_predictions(
             y_prob_arr,
             fraud_cost=fraud_cost,
             friction_cost=friction_cost,
-            model_name=model_name,
+            model_name=plot_label,
             save_path=directory / f"threshold_cost_{model_name}.png",
+            decision_threshold=decision_threshold,
             target_recall=target_recall,
         )
 
@@ -645,20 +643,26 @@ def evaluate_predictions(
     report = EvaluationReport(
         model_name=model_name,
         threshold_default=threshold_default,
-        threshold_optimal=optimum.threshold,
+        threshold_optimal=decision_threshold,
         metrics_at_default=metrics_default,
         metrics_at_optimal=metrics_optimal,
         cost_at_default=float(default_fn * fraud_cost + default_fp * friction_cost),
-        cost_optimal=optimum.cost,
+        cost_optimal=operating_cost,
         fraud_cost=fraud_cost,
         friction_cost=friction_cost,
         n_samples=int(y_true_arr.size),
         fraud_rate=float(y_true_arr.mean()),
         extras={
-            "expected_cost_per_transaction": optimum.expected_cost_per_transaction,
+            "expected_cost_per_transaction": operating_cost / len(y_true_arr),
+            "cost_per_1000": 1000 * operating_cost / len(y_true_arr),
+            "alerts": int(
+                metrics_optimal["true_positives"] + metrics_optimal["false_positives"]
+            ),
             "evaluation_seconds": round(time.perf_counter() - started, 2),
         },
     )
+    if evaluation_period:
+        report.extras["period"] = evaluation_period
     LOGGER.info(report.summary_line())
     return report
 

@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
 """Command-line entry point for the financial fraud detection pipeline.
 
-The pipeline runs the following stages, each of which can be enabled or
-disabled from the CLI:
-
-1. **Preprocess** - merge, clean, engineer, encode, chronological split,
-   optional downcasting, optional SMOTE (training fold only).
-2. **Feature selection** (``--run_shap_selection``) - baseline XGBoost +
-   TreeSHAP ranking, top-30 shortlist exported to JSON.
-3. **Tuning** (``--tune``) - Optuna search maximising validation PR-AUC.
-4. **Training** - XGBoost/LightGBM/CatBoost (and the time-aware OOF stacking
-   ensemble) on the selected features.
-5. **Evaluation** - PR-AUC, ROC-AUC, F1, balanced accuracy, Brier, plus
-   cost-sensitive threshold optimisation and saved figures.
-6. **Explainability** (``--explain``) - SHAP, permutation importance, LIME and
-   PDP artifacts.
+Development windows select the model by average precision. A subsequent
+calibration period fixes its cost-sensitive threshold. Final-test rows supply
+the reported evaluation metrics and optional explanations.
 
 Examples
 --------
@@ -52,30 +41,24 @@ try:  # ``resource`` is POSIX-only; Windows falls back to a 0.0 RSS estimate.
 except ImportError:  # pragma: no cover - Windows
     resource = None  # type: ignore[assignment]
 
-import numpy as np
 import pandas as pd
 
 from src import __version__
 from src.config import PipelineConfig, configure_logging
-from src.evaluation import EvaluationReport, evaluate_predictions, save_report
-from src.feature_selection import run_feature_selection
-from src.models import (
-    DEFAULT_MODEL_NAMES,
-    StackingEnsemble,
-    build_model,
-    chronological_holdout,
-    cross_validate_time_series,
-    fit_estimator,
-    save_model,
-    tune_model,
+from src.evaluation import (
+    EvaluationReport,
+    evaluate_predictions,
+    optimise_threshold,
+    save_report,
 )
+from src.models import DEFAULT_MODEL_NAMES, StackingEnsemble, save_model
 from src.preprocessing import (
     ProcessedData,
-    apply_resampling,
-    build_processed_dataset,
-    load_processed_dataset,
-    select_features,
+    load_raw_data,
+    save_processed_dataset,
+    split_by_time,
 )
+from src.temporal import compare_candidates, fit_base, period_summary, prepare_window
 from src.xai import run_xai
 
 LOGGER = logging.getLogger("ffdd.pipeline")
@@ -289,7 +272,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--validation_fraction",
         type=float,
         default=None,
-        help="Chronologically last fraction reserved for validation.",
+        help="Chronologically last fraction reserved for final testing.",
+    )
+    parser.add_argument(
+        "--calibration_fraction",
+        type=float,
+        default=None,
+        help="Share of all rows reserved for threshold calibration.",
     )
     parser.add_argument(
         "--missing_threshold",
@@ -302,8 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         choices=["time", "timeseries_cv"],
-        help="'time' = chronological hold-out only; 'timeseries_cv' also runs "
-        "expanding-window CV over the training period.",
+        help="Legacy split setting; both choices use rolling development evaluation.",
     )
     parser.add_argument(
         "--encoding",
@@ -417,6 +405,7 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         "tuning_trials": args.tuning_trials,
         "tuning_timeout_seconds": tuning_timeout,
         "validation_fraction": args.validation_fraction,
+        "calibration_fraction": args.calibration_fraction,
         "split_method": args.split_method,
         "missing_drop_threshold": args.missing_threshold,
         "encoding_strategy": args.encoding,
@@ -459,28 +448,25 @@ def _subset_by_time(
     return sample.sort_values(time_column, kind="mergesort").reset_index(drop=True)
 
 
-def _load_and_prepare(
+def _load_transactions(
     config: PipelineConfig, args: argparse.Namespace
-) -> ProcessedData:
-    """Preprocess raw data (or reload cached artifacts)."""
-    if args.reuse_processed and (config.processed_dir / "metadata.json").exists():
-        LOGGER.info("Loading cached processed dataset from %s", config.processed_dir)
-        return load_processed_dataset(config.processed_dir)
-
-    from src.preprocessing import load_raw_data
-
-    data_dir = resolve_data_directory(config.data_path, config.root)
-    transaction_path, identity_path = detect_dataset_paths(data_dir)
-    LOGGER.info("Transaction CSV: %s", transaction_path)
-    LOGGER.info(
-        "Identity CSV: %s", identity_path if identity_path else "not found (skipping)"
-    )
-    raw = load_raw_data(
-        config,
-        transaction_path=transaction_path,
-        identity_path=identity_path,
-        load_identity=identity_path is not None,
-    )
+) -> pd.DataFrame:
+    """Cache source rows, since older encoded caches cannot support fold-local fits."""
+    cache = config.processed_dir / "temporal_transactions.parquet"
+    if args.reuse_processed and cache.exists():
+        raw = pd.read_parquet(cache)
+    else:
+        data_dir = resolve_data_directory(config.data_path, config.root)
+        transaction_path, identity_path = detect_dataset_paths(data_dir)
+        raw = load_raw_data(
+            config,
+            transaction_path=transaction_path,
+            identity_path=identity_path,
+            load_identity=identity_path is not None,
+            downcast=False,
+        )
+        if config.save_intermediate:
+            raw.to_parquet(cache, index=False)
     if args.sample_rows:
         LOGGER.warning(
             "SMOKE TEST: subsampling %s of %s rows",
@@ -493,7 +479,7 @@ def _load_and_prepare(
             config.time_columns[0],
             config.random_state,
         )
-    return build_processed_dataset(config, raw_df=raw)
+    return raw
 
 
 def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineResult:
@@ -509,219 +495,136 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineRe
 
     # ---- 1. Preprocess --------------------------------------------------
     with StageTimer("1_preprocess", timings):
-        processed = _load_and_prepare(config, args)
-    LOGGER.info("Dataset ready: %s", processed.summary())
+        raw = _load_transactions(config, args)
+        time_column = config.time_columns[0]
+        before_test, test = split_by_time(
+            raw, time_column=time_column, validation_fraction=config.validation_fraction
+        )
+        dev, calibration = split_by_time(
+            before_test,
+            time_column=time_column,
+            validation_fraction=config.calibration_fraction
+            / (1 - config.validation_fraction),
+        )
+        del raw, before_test
 
-    feature_names = processed.feature_names
-    X_train, X_valid = processed.X_train, processed.X_valid
-    y_train, y_valid = processed.y_train, processed.y_valid
+    with StageTimer("2_development_selection", timings):
+        best_name, params, fold_scores, oof = compare_candidates(dev, config)
+        cv_path = config.reports_dir / "cv_scores.json"
+        cv_path.write_text(json.dumps(fold_scores, indent=2))
+        artifacts.append(cv_path)
+        if config.tune:
+            best_params = config.reports_dir / "best_params.json"
+            best_params.write_text(json.dumps(params, indent=2))
+            artifacts.append(best_params)
 
-    # ---- 2. Feature selection ------------------------------------------
-    if config.run_shap_selection:
-        with StageTimer("2_feature_selection", timings):
-            selection = run_feature_selection(
-                X_train,
-                y_train,
-                X_valid=X_valid,
-                y_valid=y_valid,
-                top_n=config.top_n_features,
-                n_estimators=config.baseline_n_estimators,
-                shap_sample_size=config.shap_sample_size,
-                output_dir=config.outputs_dir,
-                random_state=config.random_state,
-                n_jobs=config.n_jobs,
-            )
-            feature_names = selection.selected_features
+    with StageTimer("3_final_fit", timings):
+        window = prepare_window(dev, config, config.outputs_dir)
+        feature_names = window.features
+        if config.run_shap_selection:
             artifacts.extend(
                 [
-                    selection.selection_path,
-                    selection.ranking_path,
+                    config.outputs_dir / "selected_features.json",
+                    config.outputs_dir / "shap_feature_ranking.csv",
                 ]
             )
-            LOGGER.info(
-                "Reduced feature space from %d to %d columns",
-                processed.X_train.shape[1],
-                len(feature_names),
-            )
-    else:
-        LOGGER.info("SHAP feature selection disabled; using all features")
-
-    X_train_sel = select_features(X_train, feature_names)
-    X_valid_sel = select_features(X_valid, feature_names)
-    processed.feature_names = list(feature_names)
-
-    # Keep a chronologically-ordered copy of the training period. Time-based CV
-    # and stacking rely on index order == time order, so SMOTE must be applied
-    # *inside* their folds (and only to the gradient-fit portion), never to this
-    # whole frame up front.
-    X_train_time = X_train_sel
-    y_train_time = y_train
-
-    resample_seconds = 0.0
-
-    # ---- 4. Tuning + training ------------------------------------------
-    tuned_params: dict[str, dict[str, Any]] = {}
-    fold_scores: dict[str, Any] = {}
-    fitted: dict[str, Any] = {}
-    reports: dict[str, EvaluationReport] = {}
-
-    if config.tune:
-        with StageTimer("4a_optuna_tuning", timings):
-            for model_name in config.train_models:
-                tuning = tune_model(
-                    X_train_time,
-                    y_train_time,
-                    X_valid_sel,
-                    y_valid,
-                    model_name=model_name,
-                    n_trials=config.tuning_trials,
-                    timeout=config.tuning_timeout_seconds,
-                    random_state=config.random_state,
-                    n_jobs=config.n_jobs,
-                    resample_strategy=config.resample_strategy,
-                    resample_ratio=config.resample_ratio,
-                    study_name=f"{model_name}_ieee_cis",
-                    storage=str(config.reports_dir / "optuna_studies.db"),
-                )
-                tuned_params[model_name] = tuning["best_params"]
-                LOGGER.info(
-                    "Tuned %s: PR-AUC %.5f over %d trials",
-                    model_name,
-                    tuning["best_value"],
-                    tuning["n_trials"],
-                )
-            tuning_path = config.reports_dir / "best_params.json"
-            tuning_path.write_text(json.dumps(tuned_params, indent=2))
-            artifacts.append(tuning_path)
-
-    # Expanding-window CV is useful on its own (stability check), so it runs
-    # whenever tuning produced parameters OR the user asked for CV explicitly.
-    if config.tune or config.split_method == "timeseries_cv":
-        with StageTimer("4b_time_series_cv", timings):
-            for model_name in config.train_models:
-                fold_scores[model_name] = cross_validate_time_series(
-                    X_train_time,
-                    y_train_time,
-                    model_name=model_name,
-                    n_splits=config.n_time_folds,
-                    validation_fraction=config.validation_fraction,
-                    random_state=config.random_state,
-                    n_jobs=config.n_jobs,
-                    resample_strategy=config.resample_strategy,
-                    resample_ratio=config.resample_ratio,
-                    resample_k_neighbors=config.resample_k_neighbors,
-                    params_overrides=tuned_params.get(model_name),
-                )
-            cv_path = config.reports_dir / "cv_scores.json"
-            cv_path.write_text(json.dumps(fold_scores, indent=2))
-            artifacts.append(cv_path)
-
-    with StageTimer("4c_model_training", timings):
-        # Carve the early-stopping slice from the end of the *chronological*
-        # training period first, then resample only the gradient-fit portion so
-        # synthetic samples never leak into the stopping slice.
-        es_fraction = config.early_stopping_fraction if config.early_stopping else 0.0
-        X_fit, y_fit, X_stop, y_stop = chronological_holdout(
-            X_train_time, y_train_time, fraction=es_fraction
-        )
-        if config.resample_strategy != "none":
-            with StageTimer("3_resampling", timings):
-                before = len(X_fit)
-                X_fit, y_fit = apply_resampling(
-                    X_fit,
-                    y_fit,
-                    strategy=config.resample_strategy,
-                    ratio=config.resample_ratio,
-                    k_neighbors=config.resample_k_neighbors,
-                    random_state=config.resample_random_state,
-                )
-                LOGGER.info(
-                    "Training rows %s -> %s (early-stopping slice untouched: %s)",
-                    f"{before:,}",
-                    f"{len(X_fit):,}",
-                    f"{len(X_stop):,}" if X_stop is not None else "none",
-                )
-            resample_seconds = timings["3_resampling"]["seconds"]
-        LOGGER.info(
-            "Training rows: %s (early-stopping slice: %s)",
-            f"{len(X_fit):,}",
-            f"{len(X_stop):,}" if X_stop is not None else "none",
-        )
-        for model_name in config.train_models:
-            LOGGER.info("Training %s on %s rows", model_name, f"{len(X_fit):,}")
-            model = build_model(
-                model_name,
-                y_train=y_fit,
-                random_state=config.random_state,
-                n_jobs=config.n_jobs,
-                overrides=tuned_params.get(model_name),
-            )
-            fit_started = time.perf_counter()
-            fit_estimator(
-                model,
-                X_fit,
-                y_fit,
-                X_stop=X_stop,
-                y_stop=y_stop,
-                early_stopping_rounds=(
-                    config.early_stopping_rounds if config.early_stopping else None
-                ),
-            )
-            fit_seconds = time.perf_counter() - fit_started
-            probabilities = np.asarray(model.predict_proba(X_valid_sel))[:, 1]
-            report = evaluate_predictions(
-                y_valid,
-                probabilities,
-                model_name=model_name,
-                fraud_cost=config.fraud_cost,
-                friction_cost=config.friction_cost,
-                figures_dir=config.figures_dir,
-                threshold_grid_size=config.threshold_grid_size,
-                target_recall=config.target_recall,
-            )
-            report.extras["fit_seconds"] = round(fit_seconds, 2)
-            reports[model_name] = report
-            fitted[model_name] = model
-            artifact = save_model(model, config.models_dir / f"{model_name}.joblib")
-            artifacts.append(artifact)
-            LOGGER.info("%s | %s", model_name, report.summary_line())
-
-    # ---- 5. Stacking ensemble ------------------------------------------
-    if config.stacking and len(config.train_models) >= 2:
-        with StageTimer("5_stacking", timings):
+        fitted = {
+            name: fit_base(window, name, params.get(name, {}), config)
+            for name in config.train_models
+        }
+        if "stacking" in fold_scores["scores"]:
             ensemble = StackingEnsemble(
                 config.train_models,
                 meta_c=config.stacking_meta_c,
                 n_splits=config.stacking_n_splits,
-                random_state=config.random_state,
                 n_jobs=config.n_jobs,
                 resample_strategy=config.resample_strategy,
                 resample_ratio=config.resample_ratio,
-                params_overrides=tuned_params,
+                params_overrides=params,
+                random_state=config.random_state,
             )
-            # Feed the chronologically-ordered frame; SMOTE (if enabled) is
-            # applied inside each OOF fold's gradient-fit portion only.
-            ensemble.fit(X_train_time, y_train_time)
-            probabilities = ensemble.predict_proba(X_valid_sel)[:, 1]
+            fitted["stacking"] = ensemble.fit_from_oof(
+                oof, dev[config.target_column], fitted, feature_names
+            )
+        for name, model in fitted.items():
+            artifacts.append(save_model(model, config.models_dir / f"{name}.joblib"))
+
+    with StageTimer("4_calibration", timings):
+        X_cal = window.transform(calibration, config)
+        thresholds = {
+            name: optimise_threshold(
+                calibration[config.target_column],
+                model.predict_proba(X_cal)[:, 1],
+                fraud_cost=config.fraud_cost,
+                friction_cost=config.friction_cost,
+                grid_size=config.threshold_grid_size,
+                target_recall=config.target_recall,
+            ).threshold
+            for name, model in fitted.items()
+        }
+
+    with StageTimer("5_final_test", timings):
+        X_valid_sel = window.transform(test, config)
+        y_valid = test[config.target_column]
+        probabilities_by_name = {
+            name: model.predict_proba(X_valid_sel)[:, 1]
+            for name, model in fitted.items()
+        }
+        reports = {}
+        for name, probabilities in probabilities_by_name.items():
             report = evaluate_predictions(
                 y_valid,
                 probabilities,
-                model_name="stacking",
+                model_name=name,
+                decision_threshold=thresholds[name],
+                evaluation_period="final_test",
                 fraud_cost=config.fraud_cost,
                 friction_cost=config.friction_cost,
                 figures_dir=config.figures_dir,
-                threshold_grid_size=config.threshold_grid_size,
-                target_recall=config.target_recall,
             )
-            report.extras["oof_pr_auc"] = dict(ensemble.oof_scores_)
-            reports["stacking"] = report
-            fitted["stacking"] = ensemble
-            artifacts.append(
-                save_model(ensemble, config.models_dir / "stacking.joblib")
+            report.extras.update(
+                threshold_source="calibration",
+                development_mean_ap=fold_scores["scores"][name],
             )
-            LOGGER.info("stacking | %s", report.summary_line())
-    elif config.stacking:
-        LOGGER.warning("Stacking requires at least two base models; skipped")
+            reports[name] = report
+    periods = {
+        name: period_summary(rows, config)
+        for name, rows in (
+            ("development", dev),
+            ("calibration", calibration),
+            ("final_test", test),
+        )
+    }
+    processed = ProcessedData(
+        window.X,
+        X_valid_sel,
+        window.y,
+        y_valid,
+        window.fit_times,
+        test[time_column],
+        feature_names,
+        {
+            **window.state,
+            "periods": periods,
+            "config": config.to_dict(),
+            "n_train": len(window.y),
+            "n_valid": len(y_valid),
+            "feature_names": feature_names,
+            "n_features": len(feature_names),
+            "time_column": time_column,
+            "target_column": config.target_column,
+            "fraud_rate_train": float(window.y.mean()),
+            "fraud_rate_valid": float(y_valid.mean()),
+            "time_split": {
+                "train_max": float(window.fit_times.max()),
+                "valid_min": periods["final_test"]["time_min"],
+                "valid_max": periods["final_test"]["time_max"],
+            },
+        },
+    )
+
+    if config.save_intermediate:
+        save_processed_dataset(processed, config.processed_dir)
 
     # ---- 6. Reports -----------------------------------------------------
     with StageTimer("6_reporting", timings):
@@ -736,17 +639,13 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineRe
         LOGGER.info("Leaderboard:\n%s", leaderboard.to_string(index=False))
 
     # ---- 7. Explainability ---------------------------------------------
-    best_name = max(
-        reports,
-        key=lambda key: reports[key].metrics_at_optimal.get("pr_auc", float("nan")),
-    )
     if config.explain:
         with StageTimer("7_explainability", timings):
             best_model = fitted[best_name]
-            probabilities = np.asarray(best_model.predict_proba(X_valid_sel))[:, 1]
+            probabilities = probabilities_by_name[best_name]
             xai_report = run_xai(
                 best_model,
-                X_train_sel,
+                window.X,
                 X_valid_sel,
                 y_valid,
                 probabilities,
@@ -763,6 +662,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineRe
 
     # ---- 8. Run manifest ------------------------------------------------
     total_seconds = time.perf_counter() - started
+    final_ap = reports[best_name].metrics_at_optimal["pr_auc"]
     manifest = {
         "version": __version__,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -770,11 +670,12 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineRe
         "peak_rss_mb": round(peak_rss_mb(), 1),
         "stages": timings,
         "best_model": best_name,
-        "best_pr_auc": reports[best_name].metrics_at_optimal["pr_auc"],
+        "best_pr_auc": final_ap if pd.notna(final_ap) else None,
+        "best_pr_auc_period": "final_test",
         "n_features_used": len(feature_names),
-        "n_train_rows": len(X_fit),
+        "n_train_rows": len(window.X),
         "n_valid_rows": len(X_valid_sel),
-        "fraud_rate_train": float(y_train.mean()),
+        "fraud_rate_train": float(window.y.mean()),
         "fraud_rate_valid": float(y_valid.mean()),
         "fold_scores": fold_scores,
         "artifacts": [str(p) for p in artifacts],
@@ -783,7 +684,10 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace) -> PipelineRe
             "machine": platform.machine(),
             "system": platform.system(),
         },
-        "resample_seconds": resample_seconds,
+        "periods": periods,
+        "selection_period": "development",
+        "thresholds_from_calibration": thresholds,
+        "tuned_parameters": params,
     }
     manifest_path = config.reports_dir / "run_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, default=str))
@@ -819,6 +723,10 @@ def _build_leaderboard(reports: dict[str, EvaluationReport]) -> pd.DataFrame:
         rows.append(
             {
                 "model": name,
+                "development_mean_ap": report.extras["development_mean_ap"],
+                "evaluation_period": "final_test",
+                "alerts": report.extras["alerts"],
+                "cost_per_1000": report.extras["cost_per_1000"],
                 "roc_auc": round(optimal["roc_auc"], 5),
                 "pr_auc": round(optimal["pr_auc"], 5),
                 "f1": round(optimal["f1"], 4),
@@ -830,7 +738,7 @@ def _build_leaderboard(reports: dict[str, EvaluationReport]) -> pd.DataFrame:
                 "expected_cost": round(report.cost_optimal, 1),
             }
         )
-    frame = pd.DataFrame(rows).sort_values("pr_auc", ascending=False)
+    frame = pd.DataFrame(rows).sort_values("development_mean_ap", ascending=False)
     return frame.reset_index(drop=True)
 
 

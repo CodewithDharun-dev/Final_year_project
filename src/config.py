@@ -200,7 +200,7 @@ class PipelineConfig:
     target_encoding_smoothing:
         Smoothing constant for target encoding (higher = stronger shrinkage).
     target_encoding_folds:
-        Inner time-ordered folds used for out-of-fold target encoding.
+        Legacy setting. Target encoding updates after each distinct timestamp.
     numeric_impute_strategy:
         Imputation for numeric columns.
     resample_strategy:
@@ -240,6 +240,7 @@ class PipelineConfig:
 
     # ---- split -----------------------------------------------------------
     split_method: Literal["time", "timeseries_cv"] = "time"
+    calibration_fraction: float = 0.10
     validation_fraction: float = 0.20
     n_time_folds: int = 4
 
@@ -348,6 +349,10 @@ class PipelineConfig:
             raise ValueError("missing_drop_threshold must lie in (0, 1)")
         if not 0.0 < self.validation_fraction < 1.0:
             raise ValueError("validation_fraction must lie in (0, 1)")
+        if not 0 < self.calibration_fraction < 1 - self.validation_fraction:
+            raise ValueError(
+                "calibration and test fractions must leave development rows"
+            )
         if self.validation_fraction > 0.5:
             LOGGER.warning(
                 "validation_fraction=%.2f leaves < 50%% of rows for training",

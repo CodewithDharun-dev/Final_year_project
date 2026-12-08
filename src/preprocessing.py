@@ -18,7 +18,6 @@ Leakage-safety contract
 from __future__ import annotations
 
 import gc
-import itertools
 import json
 import logging
 import re
@@ -437,11 +436,10 @@ def _clean_cognitive_columns(df: pd.DataFrame) -> list[str]:
             lowered = series.astype("string").str.strip().str.lower()
         except (TypeError, ValueError):  # pragma: no cover
             continue
-        if lowered.isin(_PLACEHOLDER_TOKENS).any():
-            normalised = series.astype("string").str.strip()
-            normalised = normalised.where(~lowered.isin(_PLACEHOLDER_TOKENS))
-            # Collapse whitespace to keep device strings consistent.
-            df[column] = normalised.str.replace(r"\s+", " ", regex=True)
+        placeholders = lowered.isin(_PLACEHOLDER_TOKENS)
+        normalised = series.astype("string").str.strip().where(~placeholders)
+        df[column] = normalised.str.replace(r"\s+", " ", regex=True)
+        if placeholders.any():
             touched.append(column)
     return touched
 
@@ -623,30 +621,22 @@ def split_by_time(
     time_column: str,
     validation_fraction: float,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Chronologically split ``df`` into train (older) and validation (newer).
-
-    Rows are sorted by ``time_column``; the last ``validation_fraction`` of
-    rows form the validation set. Ties on the boundary stay intact because the
-    split is index based, not timestamp based.
-    """
+    """Split at the nearest row boundary between distinct timestamps."""
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must lie in (0, 1)")
-    if time_column not in df.columns:
-        raise KeyError(f"time column {time_column!r} missing")
     ordered = df.sort_values(time_column, kind="mergesort").reset_index(drop=True)
-    cut = int(len(ordered) * (1.0 - validation_fraction))
-    cut = max(1, min(cut, len(ordered) - 1))
-    train = ordered.iloc[:cut].reset_index(drop=True)
-    valid = ordered.iloc[cut:].reset_index(drop=True)
-    LOGGER.info(
-        "Time split at row %d: train <= %s < validation <= %s",
-        cut,
-        ordered[time_column].iloc[cut - 1],
-        ordered[time_column].iloc[-1],
+    times = ordered[time_column]
+    if times.isna().any():
+        raise ValueError("missing timestamps prevent temporal validation")
+    boundaries = np.flatnonzero(times.to_numpy()[1:] != times.to_numpy()[:-1]) + 1
+    if not len(boundaries):
+        raise ValueError("need at least two distinct timestamps to split a period")
+    cut = boundaries[
+        np.argmin(np.abs(boundaries - len(times) * (1 - validation_fraction)))
+    ]
+    return ordered.iloc[:cut].reset_index(drop=True), ordered.iloc[cut:].reset_index(
+        drop=True
     )
-    # Both frames are re-indexed from 0 so that positional and label alignment
-    # stay identical across X, y and any downstream sampled subsets.
-    return train, valid
 
 
 def time_series_folds(
@@ -656,52 +646,31 @@ def time_series_folds(
     time_values: Sequence[float] | np.ndarray | None = None,
     validation_fraction: float = 0.20,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Build leakage-free expanding-window folds.
+    """Return exactly n_splits expanding windows, keeping equal times together.
 
-    Data must already be sorted chronologically. When ``time_values`` are
-    given, folds are constructed so that every training index precedes every
-    validation index, even if timestamps repeat.
+    The requested validation width is capped to leave an initial training block.
     """
-    if n_samples < 4:
-        raise ValueError("need at least 4 samples to build time folds")
-    folds: list[tuple[np.ndarray, np.ndarray]] = []
-    if time_values is None:
-        # Each fold consumes `test_size` rows, and at least one row must remain
-        # for training, so n_splits * test_size must stay below n_samples.
-        test_size = max(1, int(n_samples * validation_fraction))
-        effective_splits = max(1, min(n_splits, n_samples // 2))
-        while (
-            effective_splits > 1
-            and effective_splits * test_size >= n_samples - test_size
-        ):
-            effective_splits -= 1
-        splits = TimeSeriesSplit(n_splits=effective_splits, test_size=test_size)
-        for train_idx, valid_idx in splits.split(np.arange(n_samples)):
-            folds.append((train_idx, valid_idx))
-        return folds
-
-    values = np.asarray(time_values)
-    order = np.argsort(values, kind="mergesort")
-    sorted_values = values[order]
-    unique_times = np.unique(sorted_values)
-    if len(unique_times) < n_splits + 1:
+    times = np.arange(n_samples) if time_values is None else np.asarray(time_values)
+    if len(times) != n_samples or pd.isna(times).any():
+        raise ValueError("provide one nonmissing timestamp per row")
+    if n_splits < 2 or not 0 < validation_fraction < 1:
+        raise ValueError("need at least two folds and a fraction in (0, 1)")
+    unique, groups = np.unique(times, return_inverse=True)
+    width = min(
+        max(1, int(len(unique) * validation_fraction)), len(unique) // (n_splits + 1)
+    )
+    if not width:
         raise ValueError(
-            f"cannot build {n_splits} time folds from {len(unique_times)} time points"
+            f"cannot build {n_splits} folds from {len(unique)} distinct timestamps"
         )
-    # Reserve the first half of unique time points for growing training data.
-    usable = unique_times[
-        np.linspace(
-            int(len(unique_times) * 0.45), len(unique_times) - 1, n_splits + 1
-        ).astype(int)
+    folds = TimeSeriesSplit(n_splits=n_splits, test_size=width)
+    return [
+        (
+            np.flatnonzero(groups < hold[0]),
+            np.flatnonzero((groups >= hold[0]) & (groups <= hold[-1])),
+        )
+        for _, hold in folds.split(unique)
     ]
-    for start, end in itertools.pairwise(usable):
-        train_mask = sorted_values < start
-        valid_mask = (sorted_values >= start) & (sorted_values < end)
-        train_idx = np.sort(order[train_mask])
-        valid_idx = np.sort(order[valid_mask])
-        if len(train_idx) and len(valid_idx):
-            folds.append((train_idx, valid_idx))
-    return folds
 
 
 # --------------------------------------------------------------------------- #
@@ -819,7 +788,6 @@ def _target_encoding(
     column: str,
     *,
     smoothing: float,
-    n_folds: int,
 ) -> tuple[pd.Series, pd.Series, dict[str, float], list[str]]:
     """Out-of-fold, time-ordered target encoding.
 
@@ -829,25 +797,31 @@ def _target_encoding(
     """
     train_cat = _normalise_categories(train_series)
     valid_cat = _normalise_categories(valid_series)
-    prior = float(target.mean())
-    encoded = pd.Series(prior, index=train_cat.index, dtype="float64")
-
-    folds = time_series_folds(
-        len(train_cat),
-        n_splits=max(2, n_folds),
-        time_values=time_values.to_numpy(),
+    # The first time block has no observed history. The neutral prior is fixed
+    # independently of labels. Later blocks use only strictly earlier outcomes.
+    if time_values.isna().any() or smoothing < 0:
+        raise ValueError(
+            "target encoding requires timestamps and nonnegative smoothing"
+        )
+    observations = pd.DataFrame(
+        {"time": time_values, "category": train_cat, "label": target}
     )
-    for train_idx, valid_idx in folds:
-        mapping = _smoothed_target_map(
-            train_cat.iloc[train_idx],
-            target.iloc[train_idx],
-            prior,
-            smoothing,
-        )
-        encoded.iloc[valid_idx] = (
-            train_cat.iloc[valid_idx].map(mapping).fillna(prior).to_numpy()
-        )
-
+    by_time = observations.groupby("time", sort=True)["label"].agg(["sum", "count"])
+    earlier = by_time.cumsum() - by_time
+    priors = (earlier["sum"] / earlier["count"].replace(0, np.nan)).fillna(0.5)
+    by_category = observations.groupby(["time", "category"], sort=True)["label"].agg(
+        ["sum", "count"]
+    )
+    history = by_category.groupby(level="category").cumsum() - by_category
+    prior_by_group = history.index.get_level_values("time").map(priors).to_numpy()
+    denominator = history["count"] + smoothing
+    scores = (history["sum"] + smoothing * prior_by_group) / denominator.replace(
+        0, np.nan
+    )
+    scores = scores.where(denominator > 0, prior_by_group)
+    keys = pd.MultiIndex.from_frame(observations[["time", "category"]])
+    encoded = pd.Series(scores.reindex(keys).to_numpy(), index=train_cat.index)
+    prior = float(target.mean())
     full_map = _smoothed_target_map(train_cat, target, prior, smoothing)
     valid_encoded = valid_cat.map(full_map).fillna(prior)
     return (
@@ -882,6 +856,8 @@ def encode_categoricals(
         Feature frames. Neither may contain ``target_column``; the labels are
         supplied separately via ``target`` so that no label can travel with the
         feature matrix.
+    target_folds:
+        Legacy argument. Target statistics now advance at every distinct timestamp.
     target:
         Aligned labels for ``train``. Required for ``strategy="target"``.
     time_column:
@@ -954,7 +930,6 @@ def encode_categoricals(
                 time_values,
                 column,
                 smoothing=smoothing,
-                n_folds=target_folds,
             )
             state.target_maps[column] = out[2]
             state.category_levels[column] = out[3]
@@ -1134,51 +1109,39 @@ def select_features(
     return X.loc[:, list(feature_names)]
 
 
-def build_processed_dataset(
-    config: PipelineConfig,
-    *,
-    raw_df: pd.DataFrame | None = None,
-    save: bool | None = None,
-) -> ProcessedData:
-    """Run cleaning, feature engineering, encoding and the time split.
+def prepare_features(
+    raw: pd.DataFrame, config: PipelineConfig, *, infer_numeric: bool = False
+) -> tuple[pd.DataFrame, list[str]]:
+    """Apply row-wise cleaning and feature engineering to one period."""
+    frame = raw.replace([np.inf, -np.inf], np.nan).copy()
+    # A future malformed CSV value can give a whole source column a string
+    # dtype. Recover its numeric type from the fitting prefix only. Declared
+    # categorical fields retain their semantics even if their values are digits.
+    if infer_numeric:
+        for column in detect_categorical_columns(frame):
+            if column in config.categorical_columns:
+                continue
+            observed = frame[column].notna()
+            converted = pd.to_numeric(frame[column], errors="coerce")
+            if observed.any() and converted[observed].notna().all():
+                frame[column] = converted
+    for column in ("TransactionAmt", config.time_columns[0]):
+        if column in frame:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    _clean_cognitive_columns(frame)
+    names = engineer_features(frame, config) if config.add_engineered_features else []
+    return frame, names
 
-    Pipeline order (each step fits on training data only where relevant):
 
-    1. Load/merge raw transaction + identity tables.
-    2. Normalise placeholders and engineer features.
-    3. Drop > ``missing_drop_threshold`` missing, constant and duplicate
-       columns **using the training period only**.
-    4. Chronological split into train (older) and validation (newer).
-    5. Frequency/ordinal/target-encode categoricals (fitted on train).
-    6. Median-impute numerics and downcast to ``float32``.
-    7. Optionally persist ``X_train``/``X_valid``/``y_*`` and metadata.
-    """
-    started = time.perf_counter()
-    config.ensure_directories()
+def fit_preprocessor(
+    raw: pd.DataFrame, config: PipelineConfig
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Learn the schema and encoders exclusively from gradient-fitting rows."""
+    train_period, engineered_features = prepare_features(
+        raw.reset_index(drop=True), config, infer_numeric=True
+    )
     target = config.target_column
     time_column = config.time_columns[0]
-
-    raw = raw_df if raw_df is not None else load_raw_data(config)
-    if target not in raw.columns:
-        raise KeyError(f"target column {target!r} missing from raw data")
-    if time_column not in raw.columns:
-        raise KeyError(f"time column {time_column!r} missing from raw data")
-
-    frame = raw.replace([np.inf, -np.inf], np.nan).copy()
-    cleaned = _clean_cognitive_columns(frame)
-    LOGGER.info(
-        "Normalised placeholder tokens in %d columns: %s", len(cleaned), cleaned
-    )
-
-    if config.add_engineered_features:
-        engineered_features = engineer_features(frame, config)
-    else:
-        engineered_features = []
-
-    # The split must exist before any statistic is fitted.
-    train_period, valid_period = split_by_time(
-        frame, time_column=time_column, validation_fraction=config.validation_fraction
-    )
     protected_for_drop = {target, *config.id_columns, *config.time_columns}
 
     # Each helper drops from the *training* frame and reports what it removed;
@@ -1186,10 +1149,6 @@ def build_processed_dataset(
     # periods keep an identical schema.
     train_period, audit_missing = drop_high_missing_columns(
         train_period, config.missing_drop_threshold, protected=protected_for_drop
-    )
-    dropped = [row["column"] for row in audit_missing]
-    valid_period = valid_period.drop(
-        columns=[c for c in dropped if c in valid_period.columns]
     )
 
     audit: dict[str, Any] = {
@@ -1202,19 +1161,11 @@ def build_processed_dataset(
         train_period, constants = _drop_constant_columns(
             train_period, protected_for_drop
         )
-        columns = [row["column"] for row in constants]
-        valid_period = valid_period.drop(
-            columns=[c for c in columns if c in valid_period.columns]
-        )
         audit["dropped_constant"] = constants
 
     if config.drop_duplicate_columns:
         train_period, duplicates = _drop_duplicate_columns(
             train_period, protected_for_drop
-        )
-        columns = [row["column"] for row in duplicates]
-        valid_period = valid_period.drop(
-            columns=[c for c in columns if c in valid_period.columns]
         )
         audit["dropped_duplicates"] = duplicates
 
@@ -1222,14 +1173,13 @@ def build_processed_dataset(
         c for c in train_period.columns if c not in set(config.id_columns) | {target}
     ]
     y_train = train_period[target].astype("int8")
-    y_valid = valid_period[target].astype("int8")
 
     explicit_categoricals = [
         c for c in config.categorical_columns if c in feature_columns
     ]
-    X_train, X_valid, encoding_state = encode_categoricals(
+    X_train, _, encoding_state = encode_categoricals(
         train_period[feature_columns],
-        valid_period[feature_columns],
+        train_period[feature_columns].iloc[:0],
         target_column=target,
         target=y_train,
         time_column=time_column,
@@ -1246,54 +1196,73 @@ def build_processed_dataset(
             X_train[indicator] = (
                 train_period[column].isna().astype("float32").to_numpy()
             )
-            X_valid[indicator] = (
-                valid_period[column].isna().astype("float32").to_numpy()
-            )
 
-    X_train = X_train.astype("float32")
-    X_valid = X_valid.astype("float32")
-    if X_train.isna().any().any() or X_valid.isna().any().any():
-        raise RuntimeError("encoded matrices still contain missing values")
+    return X_train, {
+        "encoding": encoding_state,
+        "audit": audit,
+        "input_features": feature_columns,
+    }
 
+
+def transform_period(
+    raw: pd.DataFrame, state: Mapping[str, Any], config: PipelineConfig
+) -> pd.DataFrame:
+    """Replay a train-fitted transform on later rows without consulting labels."""
+    frame, _ = prepare_features(raw.reset_index(drop=True), config)
+    matrix = transform_with_encoding(frame, state["encoding"])
+    if config.add_missing_indicators:
+        for column in state["input_features"]:
+            matrix[f"{column}__missing"] = frame[column].isna().astype("float32")
+    return matrix
+
+
+def build_processed_dataset(
+    config: PipelineConfig,
+    *,
+    raw_df: pd.DataFrame | None = None,
+    save: bool | None = None,
+) -> ProcessedData:
+    """Build a chronological holdout for programmatic use and notebooks."""
+    config.ensure_directories()
+    raw = raw_df if raw_df is not None else load_raw_data(config)
+    time_column, target = config.time_columns[0], config.target_column
+    train, valid = split_by_time(
+        raw, time_column=time_column, validation_fraction=config.validation_fraction
+    )
+    X_train, state = fit_preprocessor(train, config)
+    X_valid = transform_period(valid, state, config)
+    y_train, y_valid = train[target].astype("int8"), valid[target].astype("int8")
     metadata = {
-        "n_train": len(X_train),
-        "n_valid": len(X_valid),
-        "n_features": int(X_train.shape[1]),
+        **state,
+        "n_train": len(train),
+        "n_valid": len(valid),
+        "n_features": len(X_train.columns),
         "feature_names": list(X_train.columns),
         "target_column": target,
         "time_column": time_column,
         "time_split": {
-            "train_max": float(train_period[time_column].max()),
-            "valid_min": float(valid_period[time_column].min()),
-            "valid_max": float(valid_period[time_column].max()),
+            "train_max": float(train[time_column].max()),
+            "valid_min": float(valid[time_column].min()),
+            "valid_max": float(valid[time_column].max()),
         },
         "fraud_rate_train": float(y_train.mean()),
         "fraud_rate_valid": float(y_valid.mean()),
-        "encoding": encoding_state,
-        "audit": audit,
         "config": config.to_dict(),
     }
-
     processed = ProcessedData(
-        X_train=X_train,
-        X_valid=X_valid,
-        y_train=y_train,
-        y_valid=y_valid,
-        time_train=train_period[time_column].reset_index(drop=True),
-        time_valid=valid_period[time_column].reset_index(drop=True),
-        feature_names=list(X_train.columns),
-        metadata=metadata,
+        X_train,
+        X_valid,
+        y_train,
+        y_valid,
+        train[time_column],
+        valid[time_column],
+        list(X_train.columns),
+        metadata,
     )
-
     should_save = config.save_intermediate if save is None else save
     if should_save:
         save_processed_dataset(processed, config.processed_dir)
 
-    LOGGER.info(
-        "Preprocessing finished in %.1fs: %s",
-        time.perf_counter() - started,
-        processed.summary(),
-    )
     return processed
 
 

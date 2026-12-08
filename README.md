@@ -65,6 +65,7 @@ financial_fraud_detection/
 │   ├── preprocessing.py         # merge, clean, downcast, encode, split, SMOTE
 │   ├── feature_selection.py     # baseline XGBoost + TreeSHAP -> top-30 JSON
 │   ├── models.py                # Optuna, XGB/LGBM/CatBoost, OOF stacking
+│   ├── temporal.py              # fold-local transforms, tuning and model selection
 │   ├── evaluation.py            # metrics, cost-sensitive threshold, figures
 │   └── xai.py                   # SHAP, permutation importance, LIME, PDP
 │
@@ -74,44 +75,42 @@ financial_fraud_detection/
 │   ├── reports/                 # run manifest, metrics JSON, CV scores, logs
 │   └── selected_features.json   # the SHAP top-30 list
 │
-├── tests/test_pipeline.py       # 37 unit + integration tests
+├── tests/                       # Unit, integration and CLI smoke tests
 ├── main.py                      # CLI orchestration
 ├── requirements.txt             # fully pinned, verified together
 ├── pyproject.toml               # ruff + pytest configuration
 └── .gitignore
 ```
 
-### Data flow
+### Temporal evaluation protocol
 
-```
-raw CSVs ──► load_raw_data ──► merge(identity) ──► reduce_mem_usage
-                                                     │
-                              engineer_features ─────┤
-                                                     ▼
-                                        split_by_time  (train / validation)
-                                                     │
-                    ┌────────────────────────────────┼─────────────────────────────┐
-                    ▼                                ▼                             ▼
-        statistics fitted on TRAIN only      encode_categoricals          validation untouched
-        (missing threshold, medians,         (frequency/target/ordinal)   until scoring
-         category vocabularies)                     │
-                                                    ▼
-                                 run_feature_selection  (baseline XGB + TreeSHAP)
-                                                    │
-                                                    ▼
-                                      top-30 feature matrix (parquet)
-                                                    │
-                             ┌──────────────────────┼──────────────────────┐
-                             ▼                      ▼                      ▼
-                      XGBoost/LightGBM          Optuna              StackingEnsemble
-                       /CatBoost               (PR-AUC)          (time-ordered OOF)
-                             └──────────────────────┼──────────────────────┘
-                                                    ▼
-                                    evaluate_predictions + cost threshold
-                                                    │
-                                                    ▼
-                                        run_xai (SHAP / LIME / PDP)
-```
+The CLI sorts transactions by time and keeps equal timestamps together. The default
+row targets are 70% development, 10% threshold calibration, and 20% final test.
+Boundaries move to the nearest distinct timestamp. The manifest records the actual
+counts, prevalence, and time range of all three periods.
+
+1. Within development, fit pruning, imputation, encoding and optional TreeSHAP
+   selection separately for each rolling fold. If early stopping is enabled,
+   reserve the later tail before fitting those transformations. Apply SMOTE only
+   to gradient-fitting rows. Adaptive raw-table downcasting is disabled on the CLI
+   so later rows cannot determine earlier numeric precision.
+2. With tuning enabled, Optuna scores rolling folds within the initial development
+   prefix. Each invocation creates fresh studies in the SQLite database. All tuning
+   windows end before the first out-of-fold model comparison.
+3. Use the configured stacking fold count when comparing the ensemble, or the time-fold count for a base-only run. Compare candidates by **mean average precision across the same eligible development
+   windows**. The stacker's meta-learner sees only previous out-of-fold predictions
+   when scored on a window. Its warm-up and single-class comparison windows are
+   excluded for every candidate. Fit final bases on development and the final meta-model
+   on development out-of-fold predictions.
+4. Choose each candidate's cost-minimizing threshold on calibration data. Score each
+   frozen candidate once on the final test. The leaderboard is ordered by development
+   score. Final-test columns include average precision, precision, recall, alerts and
+   cost per 1,000 transactions. In the evaluation JSON the historical field names
+   `threshold_optimal` and `metrics_at_optimal` refer to the calibration-selected threshold.
+   An all-negative calibration window with a positive recall requirement raises an error.
+
+The notebook experiments and historical benchmark below use the earlier evaluation
+protocol. Use the CLI for the three-period assessment.
 
 ---
 
@@ -142,7 +141,7 @@ Verify the environment:
 
 ```bash
 python -c "import src.preprocessing, src.feature_selection, src.models, src.evaluation, src.xai; print('ok')"
-pytest -q          # 37 tests, ~9 seconds
+python -m pytest -q
 ```
 
 ---
@@ -185,8 +184,11 @@ python main.py \
 ### Common variants
 
 ```bash
-# Fast smoke test (60k rows, no tuning, no stacking) - ~40 s
-python main.py --data_path data/raw --sample_rows 60000 --no-stacking
+# Synthetic CLI smoke test (no Kaggle download required)
+python -m pytest -q tests/test_cli.py
+
+# Sampled Kaggle run with feature selection and one model
+python main.py --data_path data/raw --sample_rows 60000 --models xgboost --no-stacking --no-explain
 
 # Baseline benchmark on the full dataset (no Optuna) - a few minutes
 python main.py --data_path data/raw --explain
@@ -204,12 +206,13 @@ python main.py --config outputs/reports/run_config.json
 | `--config` | – | JSON config to load; only *explicitly passed* CLI flags override it |
 | `--tune` / `--no-tune` | `--no-tune` | Run the Optuna PR-AUC search |
 | `--run_shap_selection` / `--no-run_shap_selection` | `--run_shap_selection` | TreeSHAP top-k selection |
-| `--explain` / `--no-explain` | `--no-explain` | SHAP / LIME / PDP bundle |
+| `--explain` / `--no-explain` | `--explain` | SHAP / LIME / PDP bundle |
 | `--models` | all three | Subset of `xgboost lightgbm catboost` |
 | `--top_n` | `30` | Features retained by SHAP |
 | `--tuning_trials` / `--tuning_timeout` | `40` / `5400` | Optuna budget per model |
 | `--validation_fraction` | `0.20` | Chronologically last share held out |
-| `--split_method` | `time` | `time` = hold-out only; `timeseries_cv` also runs expanding-window CV |
+| `--calibration_fraction` | `0.10` | Fraction of all rows reserved immediately before the final test |
+| `--split_method` | `time` | Both legacy settings use rolling development windows for CLI model selection |
 | `--missing_threshold` | `0.80` | Drop columns above this missing fraction |
 | `--encoding` | `frequency` | `frequency`, `ordinal` or `target` |
 | `--resample` / `--resample_ratio` | `none` / `0.20` | `smote` / `borderline`, training folds only |
@@ -217,44 +220,18 @@ python main.py --config outputs/reports/run_config.json
 | `--fraud_cost` / `--friction_cost` | `500` / `5` | Cost model for threshold selection |
 | `--target_recall` | – | Optional recall floor for threshold search |
 | `--sample_rows` | – | Subsample raw rows (smoke testing only) |
-| `--reuse_processed` | off | Load `data/processed` instead of rebuilding |
+| `--reuse_processed` | off | Reuse cached joined source rows. An older encoded-only cache requires the source CSVs once for rebuilding |
 | `--random_state` / `--n_jobs` / `--log_level` | `42` / `-1` / `INFO` | Runtime knobs |
 
 ### Programmatic use
 
 ```python
-from src.config import PipelineConfig
-from src.preprocessing import build_processed_dataset
-from src.feature_selection import run_feature_selection
-from src.models import build_model, fit_estimator, chronological_holdout
-from src.evaluation import evaluate_predictions
+from main import build_parser, config_from_args, run_pipeline
 
-config = PipelineConfig(data_path="data/raw", project_root=".")
-processed = build_processed_dataset(config)
-
-selection = run_feature_selection(
-    processed.X_train,
-    processed.y_train,
-    X_valid=processed.X_valid,
-    y_valid=processed.y_valid,
-    top_n=30,
-    output_dir="outputs",
-)
-
-X_train = processed.X_train[selection.selected_features]
-y_train = processed.y_train
-X_fit, y_fit, X_stop, y_stop = chronological_holdout(X_train, y_train, fraction=0.10)
-
-model = build_model("xgboost", y_train=y_fit)
-fit_estimator(model, X_fit, y_fit, X_stop=X_stop, y_stop=y_stop)
-
-report = evaluate_predictions(
-    processed.y_valid,
-    model.predict_proba(processed.X_valid[selection.selected_features])[:, 1],
-    model_name="xgboost",
-    figures_dir="outputs/figures",
-)
-print(report.summary_line())
+args = build_parser().parse_args(["--data_path", "data/raw", "--no-explain"])
+result = run_pipeline(config_from_args(args), args)
+print(result.fold_scores["scores"])  # Development model comparison
+print(result.processed.metadata["periods"])
 ```
 
 ### Artifacts produced
@@ -276,7 +253,7 @@ print(report.summary_line())
 | `outputs/reports/leaderboard.csv` | Model comparison table |
 | `outputs/reports/run_manifest.json` | Stage timings, peak RSS, artifacts, platform |
 | `outputs/reports/best_params.json` | Optuna best hyper-parameters |
-| `outputs/reports/cv_scores.json` | Per-fold PR-AUC / ROC-AUC |
+| `outputs/reports/cv_scores.json` | Development AP, comparison/tuning window boundaries and selected columns |
 | `outputs/reports/pipeline_*.log` | Full run log |
 
 ---
@@ -360,18 +337,12 @@ for a chosen false negative / true positive / false positive), and
 
 ## Leakage-safety guarantees
 
-These are the invariants the pipeline is built around. Each is covered by a test.
-
-| Risk | Mitigation | Test |
-|---|---|---|
-| Random split leaks future rows | `split_by_time` orders by `TransactionDT` | `test_split_by_time_is_chronological` |
-| CV folds trained on the future | `time_series_folds` asserts `train.max < valid.min` | `test_time_series_folds_have_no_lookahead` |
-| Encoding sees validation labels | Encoders fitted on train rows only; target encoding is out-of-fold over time blocks | `test_encode_categoricals_marks_missing_and_handles_unseen` |
-| SMOTE synthesises from validation/test | `apply_resampling` is only ever called on training folds | `test_resampling_increases_minority_only` |
-| Early stopping peeks at the evaluation set | Slice taken from the end of the *training* period (`chronological_holdout`) | `test_chronological_holdout_splits_from_the_end` |
-| Stacking meta-learner sees the future | Meta-features built from expanding-window OOF predictions | `test_stacking_ensemble_uses_oof_meta_features` |
-| Feature selection uses validation labels | SHAP ranking fitted and computed on training rows only | (covered by `run_feature_selection` design) |
-| Target/ID columns reach the model | `build_processed_dataset` raises if they are present | `test_build_processed_dataset_end_to_end` |
+The temporal regression tests in `tests/test_temporal_validation.py` check
+strict timestamp boundaries, exact fold counts, target-encoding prefix invariance,
+single-class cost decisions, and unchanged earlier out-of-fold predictions after
+altering later features and labels. A tuned, stacked CLI integration test changes
+only final-test labels and checks the selected columns, hyperparameters, winner,
+and thresholds while the measured test cost changes.
 
 > **Why not `sklearn.ensemble.StackingClassifier` with `TimeSeriesSplit`?**
 > Its internal `cross_val_predict` requires a *partition* of the data and raises
@@ -385,7 +356,9 @@ These are the invariants the pipeline is built around. Each is covered by a test
 
 ## Benchmarks
 
-Measured on the **full training set** with the CLI defaults (no Optuna), using
+**Historical benchmark from the earlier two-period protocol.** Model comparison and threshold selection used the validation period also reported here. These figures predate the current development/calibration/test split.
+
+Measured on the **full training set** with the former CLI defaults (no Optuna), using
 the SHAP top-30 features. Validation = newest 20 % of `TransactionDT`
 (118,108 rows, 3.44 % fraud), training = 472,432 rows.
 
@@ -468,7 +441,7 @@ own hold-out.
 ## Testing
 
 ```bash
-pytest -q                    # 37 tests, ~9 s
+python -m pytest -q          # includes the CLI smoke test and temporal isolation checks
 pytest --cov=src -q          # with coverage (install pytest-cov)
 ruff check . && ruff format --check .
 ```
@@ -502,8 +475,7 @@ and the cost-optimal threshold are reported so the trade-off is explicit.
 
 **Why frequency encoding by default?** It is leak-free by construction and stable under
 distribution shift. Target encoding is available (`--encoding target`) and is computed
-out-of-fold over expanding time blocks, but it is more sensitive to the train/test
-period shift in this dataset.
+from counts and labels at strictly earlier timestamps. Rows sharing the first timestamp use a fixed 0.5 prior. The saved training map is applied to later periods.
 
 **Why keep `TransactionDT`?** It is a continuous time index, and time genuinely carries
 signal (fraud rate drifts). It is monotonically transformed (`TransactionDT_log`,
